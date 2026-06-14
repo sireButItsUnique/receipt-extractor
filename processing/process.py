@@ -89,7 +89,7 @@ List of Valid Codes:
 
 Required schema for each receipt object:
 {
-  "source_file": "string",
+  "source": "string",
   "vendor_name": "string",
   "date": "YYYY-MM-DD, or null",
   "subtotal": number_or_null,
@@ -99,7 +99,7 @@ Required schema for each receipt object:
 }
 
 Rules:
-- For "source_file", use the exact filename provided in the request.
+- For "source", use the exact filename provided in the request.
 - Return an array of all receipts found across all images.
 - All prices as plain numbers (e.g. 12.99 not "$12.99")
 - If there is a debit/credit slip attached to the itemized reciept, treat both as one reciept if they represent the same transaction.
@@ -113,27 +113,36 @@ Rules:
 
 client = genai.Client(api_key=API_KEY)
 
-def queryLLM(batch, prompt, n = 0):
-    try:
+def queryLLM(batch, prompt, max_retries=5):
+    for attempt in range(max_retries + 1):
+        try:
+            images = [Image.open(path) for path in batch]
+            file_map = "\n".join([f"Image {i+1} is named '{p.name}'" for i, p in enumerate(batch)])
+            prompt = f"The following images are provided:\n{file_map}\n\n{prompt}"
+            contents = [prompt] + images
 
-        images = [Image.open(path) for path in batch]
-        file_map = "\n".join([f"Image {i+1} is named '{p.name}'" for i, p in enumerate(batch)])
-        prompt = f"The following images are provided:\n{file_map}\n\n{prompt}"
-        contents = [prompt] + images
+            response = client.models.generate_content(
+                model=DEFAULT_MODEL,
+                contents=contents,
+                config={"response_mime_type": "application/json"}
+            )
 
-        # Call model
-        response = client.models.generate_content(
-            model=DEFAULT_MODEL,
-            contents=contents,
-            config={"response_mime_type": "application/json"}
-        )
-        
-        # Respect the free tier rate limit
-        time.sleep(4) 
-        
-        return {"status": "ok", "data": json.loads(response.text)}
-    except Exception as e:
-        return {"status": "error", "error": str(e)}
+            time.sleep(4)  # Respect free tier rate limit
+
+            return {"status": "ok", "data": json.loads(response.text)}
+
+        except Exception as e:
+            err = str(e)
+            retryable = any(code in err for code in ("503", "502", "429")) \
+                        or any(word in err.lower() for word in ("busy", "unavailable", "overloaded"))
+
+            if retryable and attempt < max_retries:
+                wait = 5 * (2 ** attempt)  # 5s -> 10s -> 20s -> 40s -> 80s
+                tqdm.write(f"\n  Retry {err[:80]}")
+                tqdm.write(f"    Retry {attempt+1}/{max_retries} in {wait}s...")
+                time.sleep(wait)
+            else:
+                return {"status": "error", "error": err}
 
 
 # Excel builder -----------------------------------------------------------------------
@@ -145,8 +154,8 @@ def buildSheet(results, output_path):
     ws.title = "Receipts"
     ws.row_dimensions[1].height = 20
  
-    # Col:      1       2        3        4      5       6              7        8      9      10
-    headers = ["Order", "Year", "Month", "Day", "Date", "Description",  "Total", "GST", "Net", "Code"]
+    # Col:      1       2        3        4      5       6              7        8      9      10      11
+    headers = ["Order", "Year", "Month", "Day", "Date", "Description",  "Total", "GST", "Net", "Code", "Source"]
     for col, h in enumerate(headers, 1):
         style_header(ws.cell(row=1, column=col, value=h), align="left")
  
@@ -190,11 +199,29 @@ def buildSheet(results, output_path):
                 (8, receipt.get("tax"),        "#,##0.00",   "right"),
                 (9, receipt.get("subtotal"),   "#,##0.00",   "right"),
                 (10, receipt.get("code"),      None,          "left"),
+                (11, receipt.get("source"),    None,          "left")
             ]
  
             for col, val, fmt, align in row_data:
                 style_cell(ws.cell(row=current_row, column=col, value=val), alt=alt, number_format=fmt, align=align)
- 
+
+            # Mark with error if cell is empty
+            for col in range(1, 12):
+                if ws.cell(row=current_row, column=col).value in (None, ""):
+                    c = ws.cell(row=current_row, column=col)
+                    c.border = THIN_BORDER
+                    c.fill = WARN_FILL
+
+                    if col == 8 and receipt.get("total") is not None and receipt.get("subtotal") is not None:
+                        c.value = receipt.get("total") - receipt.get("subtotal")
+                    elif col == 9 and receipt.get("total") is not None and receipt.get("tax") is not None:
+                        c.value = receipt.get("total") - receipt.get("tax")
+                    else:
+                        c.fill = ERROR_FILL
+                        c.font = ERROR_FONT
+                        c.value = "MISSED"
+
+            # Next row
             current_row += 1
             okCnt += 1
 
@@ -245,9 +272,11 @@ def main():
     # Batch
     batches = [pending[i:i + BATCH_SIZE] for i in range(0, len(pending), BATCH_SIZE)]
 
-    with tqdm(batches, unit="img", dynamic_ncols=True) as bar:
-        for i, batch_paths in enumerate(bar, 0):
-            bar.set_description(f"Batch {i+1}/{len(batches)}")
+    with tqdm(total=len(batches), unit="batch", dynamic_ncols=True) as bar:
+        for i, batch_paths in enumerate(batches, start=1):
+            
+            # Update progress
+            bar.set_description(f"Batch {i}/{len(batches)}")
             t0 = time.time()
             
             # Send all 8 paths to the function
@@ -259,13 +288,13 @@ def main():
             if batch_result["status"] == "ok":
                 returned_data = batch_result["data"]
                 
+                # Filter results for each specific image in batch and append to results
                 for img_path in batch_paths:
-                    # Filter results for this specific image
-                    receipts_for_this_img = [r for r in returned_data if r.get("source_file") == img_path.name]
+                    data = [r for r in returned_data if r.get("source") == img_path.name]
                     
                     results.append({
                         "status": "ok",
-                        "data": receipts_for_this_img,
+                        "data": data,
                         "file": img_path.name,
                         "elapsed_s": elapsed_per_img
                     })
@@ -279,13 +308,13 @@ def main():
                         "elapsed_s": elapsed_per_img
                     })
 
-            # Advance progress bar by however many images were in this batch
-            bar.update(len(batch_paths))
             bar.set_postfix(errors=errors)
+            bar.update(1)
 
             # Save cache after every batch finishes
             with open(cache_file, "w") as f:
                 json.dump(results, f, indent=2, ensure_ascii=False)
+            
 
     # Final cache save
     with open(cache_file, "w") as f:

@@ -7,6 +7,7 @@ HEADER_FONT = Font(name="Calibri", bold=True, color="000000", size=11)
 SUBHEADER_FILL = PatternFill("solid", start_color="048A81")
 ALT_ROW_FILL = PatternFill("solid", start_color="F0F4F8")
 ERROR_FILL = PatternFill("solid", start_color="FFD6D6")
+WARN_FILL = PatternFill("solid", start_color="FFF4CC")
 WHITE_FILL = PatternFill("solid", start_color="FFFFFF")
 
 BODY_FONT = Font(name="Calibri", size=10)
